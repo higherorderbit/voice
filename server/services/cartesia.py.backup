@@ -1,0 +1,64 @@
+import os
+from cartesia import Cartesia
+
+
+async def stream_tts(text: str):
+    """
+    Convert text to speech using Cartesia API with streaming
+
+    Args:
+        text: Text to convert to speech
+
+    Yields:
+        Audio chunks as bytes
+    """
+    try:
+        # Initialize client here to ensure env vars are loaded
+        client = Cartesia(api_key=os.getenv("CARTESIA_API_KEY"))
+
+        # Use Cartesia's streaming TTS (Cartesia 2.x API)
+        voice = {
+            "mode": "id",
+            "id": "a0e99841-438c-4a64-b679-ae501e7d6091"  # Cartesia default English voice
+        }
+
+        # Generate streaming audio
+        output_format = {
+            "container": "raw",
+            "encoding": "pcm_f32le",
+            "sample_rate": 24000,
+        }
+
+        # Use the bytes generator for streaming
+        # Accumulate chunks to reduce choppiness (send every ~100ms of audio)
+        chunk_buffer = b""
+        sample_size = 4  # 32-bit float = 4 bytes per sample
+        target_size = 9600  # ~100ms at 24kHz, 32-bit float = 24000 * 0.1 * 4 bytes
+
+        for chunk in client.tts.bytes(
+            model_id="sonic-english",
+            transcript=text,
+            voice=voice,
+            output_format=output_format,
+        ):
+            chunk_buffer += chunk
+
+            # Send when we have enough buffered, aligned to sample boundaries
+            if len(chunk_buffer) >= target_size:
+                # Ensure we send complete samples (multiple of 4 bytes)
+                aligned_size = (len(chunk_buffer) // sample_size) * sample_size
+                yield chunk_buffer[:aligned_size]
+                chunk_buffer = chunk_buffer[aligned_size:]
+
+        # Send remaining buffer (aligned)
+        if chunk_buffer:
+            aligned_size = (len(chunk_buffer) // sample_size) * sample_size
+            if aligned_size > 0:
+                yield chunk_buffer[:aligned_size]
+
+    except Exception as e:
+        print(f"Cartesia TTS error: {e}")
+        import traceback
+        traceback.print_exc()
+        # Return empty bytes on error
+        yield b""

@@ -1,0 +1,189 @@
+import os
+import asyncio
+import json
+import base64
+from pathlib import Path
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
+from dotenv import load_dotenv
+
+from services.whisper import transcribe_audio
+from services.claude import stream_claude_response
+from services.cartesia import stream_tts
+
+# Load .env file from parent directory
+env_path = Path(__file__).parent.parent / '.env'
+load_dotenv(dotenv_path=env_path)
+
+app = FastAPI()
+
+# Enable CORS for React frontend
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173"],  # Vite default port
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Store conversation history per connection
+conversations = {}
+
+
+@app.get("/")
+async def root():
+    return {"message": "Voice Chat API is running"}
+
+
+@app.websocket("/ws")
+async def websocket_endpoint(websocket: WebSocket):
+    await websocket.accept()
+    session_id = id(websocket)
+    conversations[session_id] = []
+
+    print(f"Client connected: {session_id}")
+
+    try:
+        while True:
+            # Receive message from frontend
+            data = await websocket.receive_text()
+            message = json.loads(data)
+
+            if message["type"] == "audio":
+                # Handle audio from user
+                await handle_audio(websocket, session_id, message["data"])
+
+            elif message["type"] == "interrupt":
+                # User interrupted - cancel ongoing operations
+                print(f"Interrupt received from {session_id}")
+                # TODO: Implement cancellation logic if needed
+
+    except WebSocketDisconnect:
+        print(f"Client disconnected: {session_id}")
+        if session_id in conversations:
+            del conversations[session_id]
+    except Exception as e:
+        print(f"Error: {e}")
+        await websocket.close()
+
+
+async def handle_audio(websocket: WebSocket, session_id: int, audio_data: str):
+    """Process audio: transcribe -> Claude -> TTS"""
+    import time
+
+    try:
+        pipeline_start = time.time()
+
+        # Step 1: Transcribe audio with Whisper
+        await websocket.send_json({
+            "type": "status",
+            "message": "Transcribing..."
+        })
+
+        whisper_start = time.time()
+        # Decode base64 audio
+        audio_bytes = base64.b64decode(audio_data)
+        transcription = await transcribe_audio(audio_bytes)
+        print(f"[Whisper] {time.time() - whisper_start:.2f}s")
+
+        if not transcription:
+            await websocket.send_json({
+                "type": "error",
+                "message": "Could not transcribe audio"
+            })
+            return
+
+        # Send transcription to frontend
+        await websocket.send_json({
+            "type": "transcription",
+            "text": transcription
+        })
+
+        # Add to conversation history
+        conversations[session_id].append({
+            "role": "user",
+            "content": transcription
+        })
+
+        # Step 2: Stream response from LLM
+        await websocket.send_json({
+            "type": "status",
+            "message": "Thinking..."
+        })
+
+        llm_start = time.time()
+        first_token_logged = False
+        full_response = ""
+        sentence_buffer = ""
+
+        async for token in stream_claude_response(conversations[session_id]):
+            if not first_token_logged:
+                print(f"[LLM] First token: {time.time() - llm_start:.2f}s")
+                first_token_logged = True
+
+            full_response += token
+            sentence_buffer += token
+
+            # Send token to frontend for display
+            await websocket.send_json({
+                "type": "token",
+                "text": token
+            })
+
+            # Check if we have a complete sentence
+            if any(punct in token for punct in ['.', '!', '?', '\n']):
+                # Send complete sentence to TTS
+                if sentence_buffer.strip():
+                    await websocket.send_json({
+                        "type": "status",
+                        "message": "Speaking..."
+                    })
+
+                    # Step 3: Convert to speech and stream
+                    tts_start = time.time()
+                    async for audio_chunk in stream_tts(sentence_buffer.strip()):
+                        # Send audio chunk to frontend
+                        audio_b64 = base64.b64encode(audio_chunk).decode('utf-8')
+                        await websocket.send_json({
+                            "type": "audio",
+                            "data": audio_b64
+                        })
+                    print(f"[TTS] {time.time() - tts_start:.2f}s")
+
+                    sentence_buffer = ""
+
+        # Handle any remaining text
+        if sentence_buffer.strip():
+            tts_start = time.time()
+            async for audio_chunk in stream_tts(sentence_buffer.strip()):
+                audio_b64 = base64.b64encode(audio_chunk).decode('utf-8')
+                await websocket.send_json({
+                    "type": "audio",
+                    "data": audio_b64
+                })
+            print(f"[TTS] {time.time() - tts_start:.2f}s")
+
+        # Add assistant response to conversation history
+        conversations[session_id].append({
+            "role": "assistant",
+            "content": full_response
+        })
+
+        print(f"[Total] {time.time() - pipeline_start:.2f}s\n")
+
+        # Signal completion
+        await websocket.send_json({
+            "type": "complete"
+        })
+
+    except Exception as e:
+        print(f"Error handling audio: {e}")
+        await websocket.send_json({
+            "type": "error",
+            "message": str(e)
+        })
+
+
+if __name__ == "__main__":
+    import uvicorn
+    uvicorn.run(app, host="0.0.0.0", port=8000)

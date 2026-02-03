@@ -1,0 +1,34 @@
+import os
+import io
+from openai import AsyncOpenAI
+
+
+async def transcribe_audio(audio_bytes: bytes) -> str:
+    """
+    Transcribe audio using OpenAI Whisper API
+
+    Args:
+        audio_bytes: Raw audio bytes (WebM, MP3, or WAV format)
+
+    Returns:
+        Transcribed text
+    """
+    try:
+        # Initialize client here to ensure env vars are loaded
+        client = AsyncOpenAI(api_key=os.getenv("OPENAI_API_KEY"))
+        # Create a file-like object from bytes
+        audio_file = io.BytesIO(audio_bytes)
+        audio_file.name = "audio.webm"  # Whisper needs a filename with extension
+
+        # Call Whisper API
+        transcription = await client.audio.transcriptions.create(
+            model="whisper-1",
+            file=audio_file,
+            language="en",  # Optional: specify language for better accuracy
+        )
+
+        return transcription.text
+
+    except Exception as e:
+        print(f"Whisper transcription error: {e}")
+        return ""

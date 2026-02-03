@@ -1,0 +1,54 @@
+import ollama
+import time
+
+
+async def stream_claude_response(conversation_history: list):
+    """
+    Stream response from local Ollama LLM
+
+    Args:
+        conversation_history: List of message dicts with 'role' and 'content'
+
+    Yields:
+        Text tokens as they're generated
+    """
+    try:
+        # Convert conversation history to Ollama format
+        messages = []
+        for msg in conversation_history:
+            messages.append({
+                'role': msg['role'],
+                'content': msg['content']
+            })
+
+        # Stream from local Ollama
+        ollama_start = time.time()
+        stream = ollama.chat(
+            model='llama3.2:3b',
+            messages=messages,
+            stream=True,
+            options={
+                'temperature': 0.7,
+                'num_predict': 512,  # Max tokens
+            }
+        )
+
+        first_chunk = True
+        token_count = 0
+
+        for chunk in stream:
+            if 'message' in chunk and 'content' in chunk['message']:
+                if first_chunk:
+                    print(f"  [Ollama] First chunk: {time.time() - ollama_start:.2f}s")
+                    first_chunk = False
+
+                token_count += 1
+                yield chunk['message']['content']
+
+        print(f"  [Ollama] Complete: {time.time() - ollama_start:.2f}s ({token_count} tokens)")
+
+    except Exception as e:
+        print(f"Ollama streaming error: {e}")
+        import traceback
+        traceback.print_exc()
+        yield f"Sorry, I encountered an error: {str(e)}"
